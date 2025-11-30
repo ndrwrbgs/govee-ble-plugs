@@ -180,12 +180,16 @@ class GoveePlugH508x:
             # events to control execution flow
             on_auth_ready = asyncio.Event()
             on_set_state_ready = asyncio.Event()
+            on_device_power_measure_ready = asyncio.Event()
 
             async def recv_handler(c, data):
                 if data[0] == 0x33 and data[1] == 0xB2:
                     on_auth_ready.set()
                 elif data[0] == 0x33 and data[1] == 0x01:
                     on_set_state_ready.set()
+                elif data[0] == 0xee and data[1] == 0x19:
+                    # now we have an interest in what the response is
+                    on_device_power_measure_ready.set()
 
             await client.start_notify(self._RECV_CHARACTERISTIC_UUID, recv_handler)
 
@@ -203,6 +207,7 @@ class GoveePlugH508x:
             async def _send_msg(msg: bytes, f: asyncio.Future):
                 try:
                     await client.write_gatt_char(self._SEND_CHARACTERISTIC_UUID, msg)
+                    # now this may be on_set_state_ready OR on_device_power_measure_ready
                     await on_set_state_ready.wait()
                 except Exception:
                     f.set_result(False)
@@ -338,6 +343,7 @@ class GoveePlugH5086(GoveePlugH508x):
     MSG_GET_AUTH_KEY = _b("aab100000000000000000000000000000000001b")
     MSG_TURN_ON = _b("3301010000000000000000000000000000000033")
     MSG_TURN_OFF = _b("3301000000000000000000000000000000000032")
+    MSG_GET_PWR_MEASURE = _b("aa000000000000000000000000000000000000aa")
 
     SEND_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
     RECV_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b10"
@@ -368,7 +374,42 @@ class GoveePlugH5086(GoveePlugH508x):
         assert port == 0
         if await self._send_message(self.MSG_TURN_OFF):
             self._is_on = False
-
+    
+    async def async_query_power_stats(self, port: int):
+        """Get power statistics from H5086.
+        
+        Requires an active connection to the device (costly for power).
+        Protocol documentation: https://github.com/egold555/Govee-Reverse-Engineering/blob/307a09874f16d43ff53971b73c0a46281de36f38/Products/H5086.md#get-device-power-measurement-aa00
+        """
+        assert port == 0
+        # _send_message needs a way to get us back info - return or callback style
+        await self._send_message(self.MSG_GET_PWR_MEASURE)
+    
+    def parse_power_data(self, response: bytearray):
+        # response Wants the data object from client.start_notify (given back to us via callback)
+        
+        assert int.from_bytes(response[:2], byteorder='big') == 0xee19, \
+            f"Invalid header: expected 0xee19, got {response[:2].hex()}"
+        
+        time_powered_on_s = int.from_bytes(response[2:5], byteorder='big')  # 3 bytes | seconds
+        accumulated_power_raw = int.from_bytes(response[5:8], byteorder='big')  # 3 bytes | 1/10 Wh
+        accumulated_power_wh = accumulated_power_raw / 10.0
+        voltage_raw = int.from_bytes(response[8:10], byteorder='big')  # 2 bytes | 1/100 V
+        voltage_v = voltage_raw / 100.0
+        current_raw = int.from_bytes(response[10:12], byteorder='big')  # 2 bytes | 1/100 A
+        current_a = current_raw / 100.0
+        power_raw = int.from_bytes(response[12:15], byteorder='big')  # 3 bytes | 1/100 W
+        power_w = power_raw / 100.0
+        power_factor_pct = int.from_bytes(response[15:16], byteorder='big')  # 1 byte | %
+        
+        return {
+            'time_powered_on': time_powered_on_s,
+            'accumulated_power': accumulated_power_wh,
+            'voltage': voltage_v,
+            'current': current_a,
+            'power': power_w,
+            'power_factor': power_factor_pct
+        }
 
 class GoveePlugPairer:
     # At least H5080, H5082, and H5086 all have the same pairing procedure
